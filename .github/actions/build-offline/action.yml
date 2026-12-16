@@ -1,0 +1,58 @@
+name: Build the offline draw.io tree
+description: Sparse-clones an upstream jgraph/drawio tag into ./upstream, runs offline/build.py on it and checks the result.
+
+inputs:
+  tag:
+    description: Upstream v* tag to build (v32.8.8)
+    required: true
+
+outputs:
+  commit:
+    description: The upstream commit the tag points at
+    value: ${{ steps.fetch.outputs.commit }}
+
+runs:
+  using: composite
+  steps:
+    - name: Fetch upstream tag sparsely
+      id: fetch
+      shell: bash
+      env:
+        SOURCE_TAG: ${{ inputs.tag }}
+        UPSTREAM: https://github.com/jgraph/drawio
+      run: |
+        set -euo pipefail
+        rm -rf upstream
+        git clone --depth 1 --branch "$SOURCE_TAG" --filter=blob:none --sparse "$UPSTREAM" upstream
+        # Cone sparse-checkout keeps the root files (LICENSE included) and the built web app.
+        git -C upstream sparse-checkout set src/main/webapp
+        echo "commit=$(git -C upstream rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
+    - name: Build and verify the offline tree
+      shell: bash
+      run: |
+        set -euo pipefail
+        python3 offline/build.py upstream
+        python3 - <<'PY'
+        import re
+        from pathlib import Path
+
+        root = Path("upstream")
+        page = (root / "index.html").read_text(encoding="utf-8")
+        if "<!-- drawio-offline:" not in page:
+            raise SystemExit("the built index.html has no drawio-offline modified-copy note")
+        if "default-src 'self';" not in page or "connect-src 'self' data: blob:\"" not in page:
+            raise SystemExit("the built index.html has no strict Content-Security-Policy")
+        if 'rel="manifest"' in page or 'rel="canonical"' in page:
+            raise SystemExit("the built index.html still has a manifest or canonical link")
+        if re.search(r'<(?:script|link|img)[^>]+(?:src|href)=["\']https?://', page, re.I):
+            raise SystemExit("the built index.html loads a resource from outside")
+        pre = (root / "js" / "PreConfig.js").read_text(encoding="utf-8")
+        if 'defaultMode: "device"' not in pre or "disableUpdate: true" not in pre:
+            raise SystemExit("js/PreConfig.js is not in offline device mode")
+        for name in ("index.html", "LICENSE", "js/app.min.js", "styles/grapheditor.css"):
+            if not (root / name).is_file():
+                raise SystemExit(f"the built tree has no {name}")
+        if (root / "irate-box-bundle.json").exists():
+            raise SystemExit("the built tree must not have an irate-box marker")
+        PY

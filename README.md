@@ -2,7 +2,7 @@
 
 This fork of [JGraph's draw.io](https://github.com/jgraph/drawio) holds the build for a general offline copy of
 the draw.io editor. The branch `offline` contains only this README, the build script (`offline/build.py`) and the
-GitHub Actions workflow that builds from an upstream tag; the upstream repository is not modified or merged here.
+GitHub Actions workflows that build from an upstream tag; the upstream repository is not modified or merged here.
 
 ## What the offline build is
 
@@ -41,30 +41,27 @@ itself is unmodified.
 
 ## Releases and box bundle
 
-One workflow, `.github/workflows/offline-release.yml`, builds two outputs from the same upstream tag:
+Two workflows build from the same upstream tag with the shared step `.github/actions/build-offline`:
 
-1. **Public release**: a GitHub release tagged with the upstream tag (for example `v32.8.8`), with the asset
-   `drawio-offline-v32.8.8.zip` (plain static files, `index.html` at the root; no irate-box marker) and release
-   notes naming the upstream commit and the asset's SHA-256.
-2. **Irate-box bundle**: a workflow artifact `irate-box-drawio-v32.8.8` holding the same static tree plus
-   `irate-box-bundle.json` (`app: drawio`, repository, ref, upstream commit, built time, run id). Artifacts expire
-   after 90 days, so the workflow also refreshes the bundle.
+1. **Public release** (`offline-release.yml`): a GitHub release tagged with the upstream tag (for example
+   `v32.8.8`), with the asset `drawio-offline-v32.8.8.zip` (plain static files, `index.html` at the root; no
+   irate-box marker) and release notes naming the upstream commit and the asset's SHA-256.
+   - **Weekly schedule**: releases the newest upstream `v*` tag when it is newer than the fork's newest release;
+     otherwise does nothing.
+   - **Manual dispatch** (`tag` input, default the newest upstream `v*` tag): releases that tag. To rebuild a tag
+     that already has a release, give it a suffix (`v32.8.8-2`); the upstream source tag stays `v32.8.8`.
+     Dispatching the base tag again picks the next free suffix.
+2. **Irate-box bundle** (`irate-box-bundle.yml`): a workflow artifact `irate-box-drawio-v32.8.8` holding the same
+   static tree plus `irate-box-bundle.json` (`app: drawio`, repository, release tag, upstream commit, built time,
+   run id). It builds the fork's newest release, or the `tag` given on dispatch.
+   - Runs after each new release (dispatched by `offline-release.yml`), on a push to `offline` that changes the
+     build, and monthly, because artifacts expire after 90 days.
 
-Triggers:
-
-- **Weekly schedule** (`offline-release.yml` on the default branch): finds the newest upstream `v*` tag. If it is
-  newer than the fork's newest release, it builds and publishes both outputs. If not, it rebuilds only the bundle
-  artifact when the last successful run is more than 30 days old, with no new release.
-- **Manual dispatch** (`tag` input, default the newest upstream `v*` tag): builds that upstream tag and publishes
-  both outputs. To rebuild a tag that already has a release, give it a suffix (`v32.8.8-2`); the asset and artifact
-  get the same suffix, while the upstream source tag stays `v32.8.8`. Dispatching the base tag again also picks the
-  next free suffix.
-
-The branch `offline` must be the fork's default branch for the weekly schedule to run.
+The branch `offline` must be the fork's default branch for the schedules to run.
 
 ## Following upstream
 
 There is nothing to merge: when JGraph tags a new `v*`, the weekly run builds it (or dispatch the workflow with that
-tag). The offline branch only holds `offline/build.py`, the workflow and this README; if a new upstream build moves
+tag). The offline branch only holds `offline/build.py`, the workflows and this README; if a new upstream build moves
 or removes a file that `offline/build.py` needs, the build fails and reports the missing file, and that list is
 updated in the fork before rebuilding.

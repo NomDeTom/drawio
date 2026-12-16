@@ -1,0 +1,108 @@
+name: Irate-Box app bundle (drawio)
+
+# Builds the irate-box add-on bundle (the offline tree plus irate-box-bundle.json) and uploads it
+# as a run artifact, irate-box-drawio-<release tag>, which the hub's librarian installs (through
+# nightly.link, or with a GitHub token). It builds the fork's newest release (or the given tag),
+# so the box runs what was released; offline-release.yml dispatches it after each new release.
+# No releases here. Artifacts expire after 90 days, so this also runs monthly.
+
+on:
+  push:
+    branches: [offline]
+    paths: ['offline/**', '.github/**']
+  schedule:
+    - cron: '41 5 1 * *'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to build (v32.8.8 or v32.8.8-2); empty for the fork's newest release
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: irate-box-bundle
+  cancel-in-progress: true
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      UPSTREAM: https://github.com/jgraph/drawio
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Decide what to build
+        id: decide
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          tag="${REQUESTED//[[:space:]]/}"
+          if [ -z "$tag" ]; then
+            # The fork's newest release; before the first release, upstream's newest v* tag.
+            tag="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' | grep -E '^v[0-9]+(\.[0-9]+)+(-[0-9]+)?$' | sort -V | tail -1 || true)"
+          fi
+          if [ -z "$tag" ]; then
+            tag="$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | awk '{print $2}' | sed 's#refs/tags/##' | grep -E '^v[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)"
+          fi
+          if ! [[ "$tag" =~ ^v[0-9]+(\.[0-9]+)+(-[0-9]+)?$ ]]; then
+            echo "tag must look like v32.8.8 or v32.8.8-2: $tag" >&2
+            exit 1
+          fi
+          {
+            echo "release_tag=$tag"
+            echo "source_tag=${tag%-*}"
+          } >> "$GITHUB_OUTPUT"
+          echo "release_tag=$tag source=${tag%-*}"
+
+      - name: Build the offline tree
+        id: build
+        uses: ./.github/actions/build-offline
+        with:
+          tag: ${{ steps.decide.outputs.source_tag }}
+
+      - name: Stage the bundle
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.decide.outputs.release_tag }}
+          UPSTREAM_COMMIT: ${{ steps.build.outputs.commit }}
+        run: |
+          set -euo pipefail
+          rm -rf bundle
+          cp -a upstream bundle
+          python3 - "$GITHUB_REPOSITORY" "$RELEASE_TAG" "$UPSTREAM_COMMIT" "$GITHUB_RUN_ID" <<'PY'
+          import json
+          import sys
+          import time
+          from pathlib import Path
+
+          repository, ref, commit, run = sys.argv[1:]
+          meta = {
+              "app": "drawio",
+              "repository": repository,
+              "ref": ref,
+              "commit": commit,
+              "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "run": int(run),
+          }
+          Path("bundle/irate-box-bundle.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+          written = json.loads(Path("bundle/irate-box-bundle.json").read_text(encoding="utf-8"))
+          if written.get("app") != "drawio" or written.get("commit") != commit or written.get("ref") != ref:
+              raise SystemExit("the bundle marker is not right")
+          if not Path("bundle/index.html").is_file() or not Path("bundle/LICENSE").is_file():
+              raise SystemExit("the bundle must have index.html and LICENSE")
+          PY
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: irate-box-drawio-${{ steps.decide.outputs.release_tag }}
+          path: bundle
+          retention-days: 90
+          compression-level: 6
+          if-no-files-found: error
