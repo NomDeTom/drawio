@@ -1,0 +1,254 @@
+name: Offline release and box bundle (drawio)
+
+# Builds draw.io's offline static app from an upstream jgraph/drawio tag and publishes a public
+# release and an irate-box bundle artifact. The weekly schedule builds a release for a newer
+# upstream v* tag, or refreshes the bundle artifact when the last successful run is over 30 days
+# old so it never expires. Manual dispatch builds the given tag (or the newest), with a suffix
+# such as v32.8.8-2 for a fork-only rebuild of an already released tag.
+
+on:
+  schedule:
+    - cron: '17 4 * * 2'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Upstream v* tag to build (v32.8.8), or v32.8.8-2 for a fork rebuild
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: offline-release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      UPSTREAM: https://github.com/jgraph/drawio
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Decide what to build
+        id: decide
+        shell: bash
+        env:
+          REQUESTED: ${{ inputs.tag }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          newest="$(git ls-remote --tags --refs "$UPSTREAM" 'v*' | awk '{print $2}' | sed 's#refs/tags/##' | grep -E '^v[0-9]+(\.[0-9]+)+$' | sort -V | tail -1)"
+          if [ -z "$newest" ]; then
+            echo "no upstream v* tag found" >&2
+            exit 1
+          fi
+          releases="$(gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" --jq '.[].tag_name' 2>/dev/null || true)"
+          valid_releases="$(printf '%s\n' "$releases" | grep -E '^v[0-9]+(\.[0-9]+)+(-[0-9]+)?$' || true)"
+          latest_actual="$(printf '%s\n' "$valid_releases" | sort -V | tail -1 || true)"
+          latest="$(printf '%s\n' "$valid_releases" | sed -E 's/-[0-9]+$//' | sort -V | tail -1 || true)"
+          build=false
+          do_release=false
+          source_tag=""
+          release_tag=""
+
+          if [ "$EVENT" = "workflow_dispatch" ]; then
+            requested="${REQUESTED:-$newest}"
+            requested="${requested//[[:space:]]/}"
+            if [[ "$requested" =~ ^(v[0-9]+(\.[0-9]+)+)-([0-9]+)$ ]]; then
+              source_tag="${BASH_REMATCH[1]}"
+              release_tag="$requested"
+            elif [[ "$requested" =~ ^v[0-9]+(\.[0-9]+)+$ ]]; then
+              source_tag="$requested"
+              release_tag="$requested"
+            else
+              echo "tag must look like v32.8.8 or v32.8.8-2: $requested" >&2
+              exit 1
+            fi
+            git ls-remote --tags --refs "$UPSTREAM" "refs/tags/$source_tag" | grep -q . || {
+              echo "upstream tag not found: $source_tag" >&2
+              exit 1
+            }
+            if printf '%s\n' "$valid_releases" | grep -qx "$release_tag"; then
+              if [[ "$requested" =~ -[0-9]+$ ]]; then
+                echo "release $release_tag already exists" >&2
+                exit 1
+              fi
+              n=2
+              while printf '%s\n' "$valid_releases" | grep -qx "${source_tag}-${n}"; do
+                n=$((n + 1))
+              done
+              release_tag="${source_tag}-${n}"
+            fi
+            build=true
+            do_release=true
+          else
+            if [ -z "$latest" ] || [ "$(printf '%s\n' "$latest" "$newest" | sort -V | tail -1)" != "$latest" ]; then
+              source_tag="$newest"
+              release_tag="$newest"
+              build=true
+              do_release=true
+            else
+              last="$(gh api "repos/${GITHUB_REPOSITORY}/actions/workflows/offline-release.yml/runs?status=success&per_page=1" --jq '.workflow_runs[0].created_at // empty' 2>/dev/null || true)"
+              refresh=false
+              if [ -z "$last" ]; then
+                refresh=true
+              else
+                last_s="$(date -u -d "$last" +%s)"
+                now_s="$(date -u +%s)"
+                if [ $(( (now_s - last_s) / 86400 )) -ge 30 ]; then
+                  refresh=true
+                fi
+              fi
+              if [ "$refresh" = true ]; then
+                source_tag="$(printf '%s' "$latest_actual" | sed -E 's/-[0-9]+$//')"
+                release_tag="$latest_actual"
+                build=true
+              fi
+            fi
+          fi
+          {
+            echo "build=$build"
+            echo "do_release=$do_release"
+            echo "source_tag=$source_tag"
+            echo "release_tag=$release_tag"
+          } >> "$GITHUB_OUTPUT"
+          echo "build=$build release=$do_release source=$source_tag release_tag=$release_tag"
+
+      - name: Fetch upstream tag sparsely
+        if: steps.decide.outputs.build == 'true'
+        shell: bash
+        env:
+          SOURCE_TAG: ${{ steps.decide.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          rm -rf upstream
+          git clone --depth 1 --branch "$SOURCE_TAG" --filter=blob:none --sparse "$UPSTREAM" upstream
+          git -C upstream sparse-checkout set src/main/webapp LICENSE
+          echo "UPSTREAM_COMMIT=$(git -C upstream rev-parse HEAD)" >> "$GITHUB_ENV"
+
+      - name: Build and verify the offline tree
+        if: steps.decide.outputs.build == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 offline/build.py upstream
+          python3 - <<'PY'
+          import re
+          from pathlib import Path
+
+          root = Path("upstream")
+          index = root / "index.html"
+          page = index.read_text(encoding="utf-8")
+          if "<!-- drawio-offline:" not in page:
+              raise SystemExit("the built index.html has no drawio-offline modified-copy note")
+          if "default-src 'self';" not in page or "connect-src 'self' data: blob:\"" not in page:
+              raise SystemExit("the built index.html has no strict Content-Security-Policy")
+          if 'rel="manifest"' in page or 'rel="canonical"' in page:
+              raise SystemExit("the built index.html still has a manifest or canonical link")
+          if re.search(r'<(?:script|link|img)[^>]+(?:src|href)=["\']https?://', page, re.I):
+              raise SystemExit("the built index.html loads a resource from outside")
+          pre = (root / "js" / "PreConfig.js").read_text(encoding="utf-8")
+          if 'defaultMode: "device"' not in pre or "disableUpdate: true" not in pre:
+              raise SystemExit("js/PreConfig.js is not in offline device mode")
+          for name in ("index.html", "LICENSE", "js/app.min.js", "styles/grapheditor.css"):
+              if not (root / name).is_file():
+                  raise SystemExit(f"the built tree has no {name}")
+          if (root / "irate-box-bundle.json").exists():
+              raise SystemExit("the built tree must not have an irate-box marker")
+          PY
+
+      - name: Package public zip and box bundle
+        id: package
+        if: steps.decide.outputs.build == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.decide.outputs.release_tag }}
+          SOURCE_TAG: ${{ steps.decide.outputs.source_tag }}
+        run: |
+          set -euo pipefail
+          asset="drawio-offline-${RELEASE_TAG}.zip"
+          out="${RUNNER_TEMP}/${asset}"
+          rm -rf bundle
+          python3 - "$out" <<'PY'
+          import sys
+          import zipfile
+          from pathlib import Path
+
+          out = sys.argv[1]
+          root = Path("upstream")
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for path in sorted(root.rglob("*")):
+                  if path.is_file():
+                      rel = path.relative_to(root).as_posix()
+                      if rel == "irate-box-bundle.json":
+                          raise SystemExit("the public zip must not carry an irate-box marker")
+                      zf.write(path, rel)
+          with zipfile.ZipFile(out) as zf:
+              names = set(zf.namelist())
+              if "index.html" not in names or "LICENSE" not in names:
+                  raise SystemExit("the public zip must have index.html at its root and LICENSE")
+              if "irate-box-bundle.json" in names:
+                  raise SystemExit("the public zip must not carry an irate-box marker")
+              page = zf.read("index.html").decode("utf-8")
+              if "<!-- drawio-offline:" not in page or "default-src 'self';" not in page:
+                  raise SystemExit("the public zip's index.html is not the offline build")
+          PY
+          cp -a upstream bundle
+          python3 - "${{ github.repository }}" "${RELEASE_TAG}" "${UPSTREAM_COMMIT}" "${GITHUB_RUN_ID}" <<'PY'
+          import json
+          import sys
+          import time
+          from pathlib import Path
+
+          repository, ref, commit, run = sys.argv[1:]
+          meta = {
+              "app": "drawio",
+              "repository": repository,
+              "ref": ref,
+              "commit": commit,
+              "built": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+              "run": int(run),
+          }
+          Path("bundle/irate-box-bundle.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+          PY
+          {
+            echo "asset_name=$asset"
+            echo "asset_path=$out"
+          } >> "$GITHUB_OUTPUT"
+          sha="$(sha256sum "$out" | cut -d' ' -f1)"
+          {
+            echo "Offline build of draw.io (JGraph's diagram editor, https://github.com/jgraph/drawio) from upstream tag ${SOURCE_TAG} at commit ${UPSTREAM_COMMIT}."
+            echo
+            echo "Keeps the built web app from src/main/webapp and LICENSE, with a strict Content-Security-Policy (no requests outside the page's own origin), no web-app manifest or canonical link, and js/PreConfig.js in device mode with cloud integrations, web fonts and the update check off. The rest of the repository, cloud clients, templates and PWA files are removed. Apache License 2.0; modified copy; see LICENSE."
+            echo
+            echo "The zip is the static tree with index.html at its root, ready to serve over HTTP (not file://)."
+            echo
+            echo "SHA-256: ${sha}  ${asset}"
+          } > "${RUNNER_TEMP}/notes.md"
+
+      - uses: actions/upload-artifact@v7
+        if: steps.decide.outputs.build == 'true'
+        with:
+          name: irate-box-drawio-${{ steps.decide.outputs.release_tag }}
+          path: bundle
+          retention-days: 90
+          compression-level: 6
+          if-no-files-found: error
+
+      - name: Create public release
+        if: steps.decide.outputs.build == 'true' && steps.decide.outputs.do_release == 'true'
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.decide.outputs.release_tag }}
+          ASSET_PATH: ${{ steps.package.outputs.asset_path }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" "$ASSET_PATH" \
+            --target "$GITHUB_SHA" \
+            --title "$RELEASE_TAG" \
+            --notes-file "${RUNNER_TEMP}/notes.md"
