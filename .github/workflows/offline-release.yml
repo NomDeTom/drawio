@@ -128,7 +128,8 @@ jobs:
           set -euo pipefail
           rm -rf upstream
           git clone --depth 1 --branch "$SOURCE_TAG" --filter=blob:none --sparse "$UPSTREAM" upstream
-          git -C upstream sparse-checkout set src/main/webapp LICENSE
+          # Cone sparse-checkout keeps the root files (LICENSE included) and the built web app.
+          git -C upstream sparse-checkout set src/main/webapp
           echo "UPSTREAM_COMMIT=$(git -C upstream rev-parse HEAD)" >> "$GITHUB_ENV"
 
       - name: Build and verify the offline tree
