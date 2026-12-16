@@ -216,6 +216,11 @@ jobs:
               "run": int(run),
           }
           Path("bundle/irate-box-bundle.json").write_text(json.dumps(meta) + "\n", encoding="utf-8")
+          written = json.loads(Path("bundle/irate-box-bundle.json").read_text(encoding="utf-8"))
+          if written.get("app") != "drawio" or written.get("commit") != commit or written.get("ref") != ref:
+              raise SystemExit("the bundle marker is not right")
+          if not Path("bundle/index.html").is_file() or not Path("bundle/LICENSE").is_file():
+              raise SystemExit("the bundle must have index.html and LICENSE")
           PY
           {
             echo "asset_name=$asset"
